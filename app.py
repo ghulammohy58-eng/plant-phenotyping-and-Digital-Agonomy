@@ -1,24 +1,17 @@
+
 import streamlit as st
 import cv2
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import os
 import io
 import math
 from datetime import datetime
 from PIL import Image
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
-from reportlab.lib.colors import HexColor
+from reportlab.lib.utils import ImageReader
 from openai import OpenAI
-
-# Optional image click component
-try:
-    from streamlit_image_coordinates import streamlit_image_coordinates
-    CLICK_COMPONENT = True
-except ImportError:
-    CLICK_COMPONENT = False
 
 
 # =========================================================
@@ -39,20 +32,16 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-
 .stApp {
     background-color: #08130F;
     color: #E7F2EA;
 }
-
 [data-testid="stSidebar"] {
     background-color: #10251B;
 }
-
 h1, h2, h3 {
     color: #9BE7B0 !important;
 }
-
 .metric-card {
     background: #14291F;
     padding: 18px;
@@ -60,18 +49,15 @@ h1, h2, h3 {
     border: 1px solid #28563B;
     margin-bottom: 10px;
 }
-
 .metric-value {
     font-size: 27px;
     font-weight: bold;
     color: #9BE7B0;
 }
-
 .metric-label {
     font-size: 13px;
     color: #B6CDBD;
 }
-
 div.stButton > button {
     background-color: #1E7B45;
     color: white;
@@ -79,18 +65,15 @@ div.stButton > button {
     border: none;
     font-weight: bold;
 }
-
 div.stButton > button:hover {
     background-color: #279B59;
     color: white;
 }
-
 div[data-testid="stFileUploader"] {
     background: #14291F;
     border-radius: 10px;
     padding: 12px;
 }
-
 </style>
 """, unsafe_allow_html=True)
 
@@ -109,9 +92,17 @@ BOARD_HEIGHT_PX = BOARD_HEIGHT_MM * PIXELS_PER_MM
 MARKER_SIZE_MM = 20
 MARKER_MARGIN_MM = 5
 
-ARUCO_DICT_ID = cv2.aruco.DICT_4X4_50
-
 ARUCO_MARKER_IDS = [0, 1, 2, 3]
+ARUCO_DICT_ID = (
+    cv2.aruco.DICT_4X4_50
+    if hasattr(cv2, "aruco")
+    else None
+)
+
+ARUCO_AVAILABLE = (
+    hasattr(cv2, "aruco")
+    and ARUCO_DICT_ID is not None
+)
 
 
 # =========================================================
@@ -127,6 +118,9 @@ if "calibration_data" not in st.session_state:
 if "leaf_results" not in st.session_state:
     st.session_state.leaf_results = None
 
+if "canopy_results" not in st.session_state:
+    st.session_state.canopy_results = None
+
 
 # =========================================================
 # IMAGE UTILITIES
@@ -139,6 +133,7 @@ def resize_image(image, max_side=2400):
     scale = min(1.0, max_side / max(h, w))
 
     if scale < 1.0:
+
         image = cv2.resize(
             image,
             (int(w * scale), int(h * scale)),
@@ -154,12 +149,10 @@ def convert_uploaded_image(uploaded_file):
 
     image = np.array(image)
 
-    image = cv2.cvtColor(
+    return cv2.cvtColor(
         image,
         cv2.COLOR_RGB2BGR
     )
-
-    return image
 
 
 def show_image(image, caption=None):
@@ -168,12 +161,15 @@ def show_image(image, caption=None):
         return
 
     if len(image.shape) == 2:
+
         st.image(
             image,
             caption=caption,
             use_container_width=True
         )
+
     else:
+
         rgb = cv2.cvtColor(
             image,
             cv2.COLOR_BGR2RGB
@@ -196,9 +192,7 @@ def metric_card(label, value, unit=""):
         f"""
         <div class="metric-card">
             <div class="metric-label">{label}</div>
-            <div class="metric-value">
-                {value} {unit}
-            </div>
+            <div class="metric-value">{value} {unit}</div>
         </div>
         """,
         unsafe_allow_html=True
@@ -225,7 +219,10 @@ def segment_green_leaf(image):
         upper_green
     )
 
-    kernel = np.ones((5, 5), np.uint8)
+    kernel = np.ones(
+        (5, 5),
+        np.uint8
+    )
 
     mask = cv2.morphologyEx(
         mask,
@@ -288,11 +285,26 @@ def get_leaf_contour(mask):
         contours,
         key=cv2.contourArea
     )
+
+
 # =========================================================
 # ARUCO MARKER GENERATION
 # =========================================================
 
+def require_aruco():
+
+    if not ARUCO_AVAILABLE:
+
+        raise RuntimeError(
+            "OpenCV ArUco module is unavailable. "
+            "Install opencv-contrib-python-headless "
+            "instead of opencv-python-headless."
+        )
+
+
 def get_aruco_dictionary():
+
+    require_aruco()
 
     return cv2.aruco.getPredefinedDictionary(
         ARUCO_DICT_ID
@@ -307,153 +319,127 @@ def generate_aruco_marker(marker_id, size_px=200):
 
         marker = cv2.aruco.generateImageMarker(
             dictionary,
-            marker_id,
-            size_px
+            int(marker_id),
+            int(size_px)
         )
 
     else:
 
         marker = cv2.aruco.drawMarker(
             dictionary,
-            marker_id,
-            size_px
+            int(marker_id),
+            int(size_px)
         )
 
     return marker
 
 
 # =========================================================
-# CALIBRATION PAD PAGE
+# CALIBRATION BOARD GENERATION
 # =========================================================
 
-elif page == "Calibration Pad":
+def generate_calibration_board():
 
-    st.title("📏 AgriPheno Pro Calibration Pad")
+    require_aruco()
 
-    st.write(
-        "Generate and download the standardized "
-        "200 × 150 mm calibration board."
+    board = np.ones(
+        (BOARD_HEIGHT_PX, BOARD_WIDTH_PX),
+        dtype=np.uint8
+    ) * 255
+
+    marker_size = (
+        MARKER_SIZE_MM * PIXELS_PER_MM
     )
 
-    st.info(
-        """
-        Calibration Board Specifications:
-
-        • Board Size: 200 × 150 mm
-        • ArUco Dictionary: DICT_4X4_50
-        • Marker IDs: 0, 1, 2, 3
-        • Marker Size: 20 × 20 mm
-        • Resolution: 10 pixels/mm
-        """
+    margin = (
+        MARKER_MARGIN_MM * PIXELS_PER_MM
     )
 
-    # Generate calibration board
+    positions = {
+
+        0: (margin, margin),
+
+        1: (
+            BOARD_WIDTH_PX - margin - marker_size,
+            margin
+        ),
+
+        2: (
+            margin,
+            BOARD_HEIGHT_PX - margin - marker_size
+        ),
+
+        3: (
+            BOARD_WIDTH_PX - margin - marker_size,
+            BOARD_HEIGHT_PX - margin - marker_size
+        )
+    }
+
+    for marker_id, (x, y) in positions.items():
+
+        marker = generate_aruco_marker(
+            marker_id,
+            marker_size
+        )
+
+        board[
+            y:y + marker_size,
+            x:x + marker_size
+        ] = marker
+
+    return board
+
+
+# =========================================================
+# CALIBRATION BOARD PDF GENERATION
+# =========================================================
+
+def create_calibration_pdf():
 
     board = generate_calibration_board()
 
-    st.subheader("Calibration Board Preview")
+    pdf_buffer = io.BytesIO()
 
-    st.image(
-        board,
-        caption="AgriPheno Pro Standard Calibration Board",
-        use_container_width=True
+    page_width = BOARD_WIDTH_MM * mm
+    page_height = BOARD_HEIGHT_MM * mm
+
+    pdf = canvas.Canvas(
+        pdf_buffer,
+        pagesize=(page_width, page_height)
     )
 
-    st.divider()
+    image_buffer = io.BytesIO()
 
-    # Generate PDF
-
-    try:
-
-        pdf_data = create_calibration_pdf()
-
-        st.download_button(
-            label="⬇️ Download Calibration Pad PDF",
-            data=pdf_data,
-            file_name="AgriPheno_Calibration_Pad.pdf",
-            mime="application/pdf",
-            key="download_calibration_pad",
-            use_container_width=True
-        )
-
-        st.success(
-            "Calibration Pad PDF is ready."
-        )
-
-    except Exception as e:
-
-        st.error(
-            f"PDF generation failed: {str(e)}"
-        )
-
-    st.divider()
-
-    # Download PNG alternative
-
-    try:
-
-        png_buffer = io.BytesIO()
-
-        Image.fromarray(board).save(
-            png_buffer,
-            format="PNG"
-        )
-
-        png_data = png_buffer.getvalue()
-
-        st.download_button(
-            label="⬇️ Download Calibration Pad PNG",
-            data=png_data,
-            file_name="AgriPheno_Calibration_Pad.png",
-            mime="image/png",
-            key="download_calibration_png",
-            use_container_width=True
-        )
-
-    except Exception as e:
-
-        st.error(
-            f"PNG generation failed: {str(e)}"
-        )
-
-    st.divider()
-
-    # Printing instructions
-
-    st.subheader("Printing Instructions")
-
-    st.markdown(
-        """
-        1. Download the PDF file.
-        2. Open it in a PDF viewer.
-        3. Select **Actual Size / 100%**.
-        4. Disable **Fit to Page**.
-        5. Print on matte white paper.
-        6. Verify the printed board using a ruler.
-
-        **Physical dimensions must be exactly 200 × 150 mm.**
-        """
+    Image.fromarray(board).save(
+        image_buffer,
+        format="PNG"
     )
 
-    st.warning(
-        """
-        Important: Do not use a resized or stretched image.
-        Incorrect printing scale will produce inaccurate
-        leaf area and length measurements.
-        """
+    image_buffer.seek(0)
+
+    pdf.drawImage(
+        ImageReader(image_buffer),
+        0,
+        0,
+        width=page_width,
+        height=page_height
     )
-#  =========================================================
-# IMAGE READER IMPORT
-# =========================================================
 
-from reportlab.lib.utils import ImageReader
+    pdf.showPage()
 
+    pdf.save()
+
+    pdf_buffer.seek(0)
+
+    return pdf_buffer.getvalue()
 
 # =========================================================
 # ARUCO DETECTOR
 # =========================================================
 
 def detect_aruco_markers(image):
+
+    require_aruco()
 
     gray = cv2.cvtColor(
         image,
@@ -462,7 +448,13 @@ def detect_aruco_markers(image):
 
     dictionary = get_aruco_dictionary()
 
-    parameters = cv2.aruco.DetectorParameters()
+    if hasattr(cv2.aruco, "DetectorParameters"):
+
+        parameters = cv2.aruco.DetectorParameters()
+
+    else:
+
+        parameters = cv2.aruco.DetectorParameters_create()
 
     if hasattr(cv2.aruco, "ArucoDetector"):
 
@@ -520,10 +512,9 @@ def get_expected_marker_corners(marker_id):
             BOARD_WIDTH_PX - margin - marker_size,
             BOARD_HEIGHT_PX - margin - marker_size
         )
-
     }
 
-    x, y = positions[marker_id]
+    x, y = positions[int(marker_id)]
 
     return np.array(
         [
@@ -555,26 +546,42 @@ def calibrate_image(image):
     source_points = []
     destination_points = []
 
+    detected_ids = set()
+
     for i, marker_id in enumerate(ids):
+
+        marker_id = int(marker_id)
 
         if marker_id not in ARUCO_MARKER_IDS:
             continue
+
+        if marker_id in detected_ids:
+            continue
+
+        detected_ids.add(marker_id)
 
         detected = corners[i].reshape(
             4, 2
         )
 
         expected = get_expected_marker_corners(
-            int(marker_id)
+            marker_id
         )
 
         source_points.extend(detected)
+
         destination_points.extend(expected)
 
-    if len(source_points) < 16:
+    if len(detected_ids) != 4:
 
-        return None, None, (
-            "چاروں calibration markers ضروری ہیں۔"
+        missing = sorted(
+            set(ARUCO_MARKER_IDS) - detected_ids
+        )
+
+        return (
+            None,
+            None,
+            f"چاروں markers ضروری ہیں۔ Missing IDs: {missing}"
         )
 
     source_points = np.array(
@@ -595,7 +602,9 @@ def calibrate_image(image):
 
     if homography is None:
 
-        return None, None, (
+        return (
+            None,
+            None,
             "Calibration transform تیار نہیں ہو سکا۔"
         )
 
@@ -632,6 +641,8 @@ def draw_detected_markers(image):
         )
 
     return output
+
+
 # =========================================================
 # LEAF MORPHOMETRY
 # =========================================================
@@ -644,7 +655,7 @@ def analyze_leaf(image):
 
     contour = get_leaf_contour(mask)
 
-    if contour is None:
+    if contour is None or cv2.contourArea(contour) <= 0:
 
         return None, None, None
 
@@ -669,8 +680,7 @@ def analyze_leaf(image):
         height_px
     )
 
-    # Calibration scale:
-    # 10 pixels = 1 mm
+    # Pixel to millimetre conversion
 
     area_mm2 = (
         area_px / (PIXELS_PER_MM ** 2)
@@ -719,46 +729,50 @@ def analyze_leaf(image):
 
     if len(selected_pixels) > 0:
 
-        mean_h = np.mean(
-            selected_pixels[:, 0]
+        mean_h = float(
+            np.mean(selected_pixels[:, 0])
         )
 
-        mean_s = np.mean(
-            selected_pixels[:, 1]
+        mean_s = float(
+            np.mean(selected_pixels[:, 1])
         )
 
-        mean_v = np.mean(
-            selected_pixels[:, 2]
+        mean_v = float(
+            np.mean(selected_pixels[:, 2])
         )
 
-        h_norm = mean_h / 179
-        s_norm = mean_s / 255
-        v_norm = mean_v / 255
+        h_norm = mean_h / 179.0
+
+        s_norm = mean_s / 255.0
+
+        v_norm = mean_v / 255.0
 
         dgci = (
             (
-                (h_norm - 60) / 60
+                (h_norm - 60.0) / 60.0
                 +
-                (1 - s_norm)
+                (1.0 - s_norm)
                 +
-                (1 - v_norm)
-            ) / 3
+                (1.0 - v_norm)
+            ) / 3.0
         )
 
     else:
 
-        mean_h = 0
-        mean_s = 0
-        mean_v = 0
-        dgci = 0
+        mean_h = 0.0
+        mean_s = 0.0
+        mean_v = 0.0
+        dgci = 0.0
 
-    # Yellow and brown pixels
+    # Yellow tissue detection
 
     yellow_mask = cv2.inRange(
         hsv,
         np.array([15, 40, 40]),
         np.array([35, 255, 255])
     )
+
+    # Brown tissue detection
 
     brown_mask = cv2.inRange(
         hsv,
@@ -788,6 +802,8 @@ def analyze_leaf(image):
             )
         ) / total_leaf_pixels
     ) * 100
+
+    # Results dictionary
 
     results = {
 
@@ -827,17 +843,17 @@ def analyze_leaf(image):
         ),
 
         "Mean Hue": round(
-            float(mean_h),
+            mean_h,
             2
         ),
 
         "Mean Saturation": round(
-            float(mean_s),
+            mean_s,
             2
         ),
 
         "Mean Brightness": round(
-            float(mean_v),
+            mean_v,
             2
         ),
 
@@ -855,7 +871,6 @@ def analyze_leaf(image):
             brown_percent,
             2
         )
-
     }
 
     output = image.copy()
@@ -883,9 +898,7 @@ def analyze_canopy(image):
 
     total_pixels = mask.size
 
-    green_pixels = np.count_nonzero(
-        mask
-    )
+    green_pixels = np.count_nonzero(mask)
 
     canopy_cover = (
         green_pixels / total_pixels
@@ -895,8 +908,7 @@ def analyze_canopy(image):
         1 - green_pixels / total_pixels
     )
 
-    # Simplified optical PAI estimate.
-    # This is not a direct LAI measurement.
+    # Simplified optical PAI estimate
 
     if gap_fraction <= 0:
 
@@ -923,397 +935,13 @@ def analyze_canopy(image):
         ),
 
         "Optical PAI Estimate": (
-            round(optical_pai, 3)
+            round(float(optical_pai), 3)
             if optical_pai is not None
             else None
         )
-
     }
 
     return results, mask
-# =========================================================
-# HEADER
-# =========================================================
-
-st.markdown(
-    """
-    <h1 style="text-align:center;">
-        🌱 AgriPheno Pro
-    </h1>
-    <p style="text-align:center;">
-        Plant Phenotyping & Digital Agronomy
-    </p>
-    """,
-    unsafe_allow_html=True
-)
-
-
-# =========================================================
-# SIDEBAR NAVIGATION
-# =========================================================
-
-st.sidebar.title("🌿 AgriPheno Pro")
-
-page = st.sidebar.radio(
-    "Navigation",
-    [
-        "Dashboard",
-        "Calibration Pad",
-        "Leaf Morphometry",
-        "Canopy Analysis",
-        "Research Data",
-        "AI Report"
-    ]
-)
-
-
-# =========================================================
-# DASHBOARD
-# =========================================================
-
-if page == "Dashboard":
-
-    st.title("Research Dashboard")
-
-    st.write(
-        """
-        AgriPheno Pro is a digital plant phenotyping
-        application designed for image-based analysis
-        of leaf morphology and canopy characteristics.
-        """
-    )
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-
-        metric_card(
-            "Total Measurements",
-            len(st.session_state.measurements)
-        )
-
-    with col2:
-
-        metric_card(
-            "Calibration",
-            "Available"
-        )
-
-    with col3:
-
-        metric_card(
-            "Analysis Modules",
-            "3"
-        )
-
-    st.subheader("Available Modules")
-
-    st.markdown("""
-    - Calibration Pad Generation
-    - ArUco Marker Detection
-    - Perspective Correction
-    - Leaf Area Measurement
-    - Leaf Length and Width
-    - Aspect Ratio
-    - Circularity and Solidity
-    - DGCI
-    - Yellow and Brown Tissue Estimation
-    - Canopy Cover
-    - Optical PAI Estimation
-    - CSV and Excel Export
-    """)
-
-
-# =========================================================
-# CALIBRATION PAD PAGE
-# =========================================================
-
-elif page == "Calibration Pad":
-
-    st.title("📏 Calibration Pad")
-
-    st.write(
-        "Generate the standardized calibration board "
-        "used by this application."
-    )
-
-    st.info(
-        "Board dimensions: 200 × 150 mm | "
-        "ArUco: DICT_4X4_50 | "
-        "Marker IDs: 0, 1, 2, 3"
-    )
-
-    board = generate_calibration_board()
-
-    st.image(
-        board,
-        caption="AgriPheno Pro Calibration Board",
-        use_container_width=True
-    )
-
-    pdf_data = create_calibration_pdf()
-
-    st.download_button(
-        label="Download Calibration Pad PDF",
-        data=pdf_data,
-        file_name="AgriPheno_Calibration_Pad.pdf",
-        mime="application/pdf"
-    )
-
-    st.warning(
-        """
-        Print at Actual Size / 100%.
-        Disable Fit to Page.
-        Verify the board dimensions with a ruler.
-        Use a flat, matte print surface.
-        """
-    )
-
-    st.subheader("Calibration Instructions")
-
-    st.markdown("""
-    1. Download the PDF.
-    2. Print at 100% scale.
-    3. Measure the board; it must be 200 × 150 mm.
-    4. Place the leaf flat inside the marker boundaries.
-    5. Capture the complete board in the photograph.
-    6. Upload that photograph in Leaf Morphometry.
-    """)
-
-
-# =========================================================
-# LEAF MORPHOMETRY PAGE
-# =========================================================
-
-elif page == "Leaf Morphometry":
-
-    st.title("🍃 Leaf Morphometry")
-
-    uploaded = st.file_uploader(
-        "Upload leaf image with calibration board",
-        type=["jpg", "jpeg", "png"]
-    )
-
-    if uploaded is not None:
-
-        image = convert_uploaded_image(
-            uploaded
-        )
-
-        image = resize_image(image)
-
-        st.subheader("Original Image")
-
-        show_image(image)
-
-        st.subheader("Calibration")
-
-        corrected, homography, error = (
-            calibrate_image(image)
-        )
-
-        if error:
-
-            st.error(error)
-
-            st.warning(
-                "چاروں ArUco markers واضح نظر آنے چاہییں۔"
-            )
-
-        else:
-
-            st.success(
-                "Perspective correction completed."
-            )
-
-            st.image(
-                cv2.cvtColor(
-                    corrected,
-                    cv2.COLOR_BGR2RGB
-                ),
-                caption="Perspective Corrected Image",
-                use_container_width=True
-            )
-
-            st.session_state.calibration_data = (
-                homography
-            )
-
-            st.subheader("Leaf Analysis")
-
-            if st.button(
-                "Analyze Leaf",
-                type="primary"
-            ):
-
-                results, mask, output = (
-                    analyze_leaf(corrected)
-                )
-
-                if results is None:
-
-                    st.error(
-                        "Leaf segmentation failed. "
-                        "Try a clearer image with a contrasting background."
-                    )
-
-                else:
-
-                    st.session_state.leaf_results = (
-                        results
-                    )
-
-                    st.session_state.measurements.append(
-                        {
-                            "Date": datetime.now().strftime(
-                                "%Y-%m-%d %H:%M:%S"
-                            ),
-                            **results
-                        }
-                    )
-
-                    st.success(
-                        "Leaf analysis completed."
-                    )
-
-                    st.subheader(
-                        "Detected Leaf Boundary"
-                    )
-
-                    show_image(output)
-
-                    st.subheader(
-                        "Segmentation Mask"
-                    )
-
-                    st.image(
-                        mask,
-                        use_container_width=True
-                    )
-
-                    st.subheader(
-                        "Morphological Measurements"
-                    )
-
-                    columns = st.columns(3)
-
-                    for i, (key, value) in enumerate(
-                        results.items()
-                    ):
-
-                        with columns[i % 3]:
-
-                            metric_card(
-                                key,
-                                value
-                            )
-
-                    st.info(
-                        """
-                        DGCI is an image-derived greenness index.
-                        It is not a calibrated SPAD chlorophyll reading.
-                        """
-                    )
-# =========================================================
-# CANOPY ANALYSIS PAGE
-# =========================================================
-
-elif page == "Canopy Analysis":
-
-    st.title("🌾 Canopy Analysis")
-
-    uploaded = st.file_uploader(
-        "Upload crop canopy image",
-        type=["jpg", "jpeg", "png"],
-        key="canopy_upload"
-    )
-
-    if uploaded is not None:
-
-        canopy_img = convert_uploaded_image(
-            uploaded
-        )
-
-        canopy_img = resize_image(
-            canopy_img
-        )
-
-        st.subheader("Uploaded Canopy Image")
-
-        show_image(canopy_img)
-
-        if st.button(
-            "Analyze Canopy",
-            type="primary"
-        ):
-
-            results, mask = analyze_canopy(
-                canopy_img
-            )
-
-            st.session_state.canopy_results = (
-                results
-            )
-
-            st.success(
-                "Canopy analysis completed."
-            )
-
-            col1, col2, col3 = st.columns(3)
-
-            with col1:
-
-                metric_card(
-                    "Canopy Cover",
-                    results["Canopy Cover (%)"],
-                    "%"
-                )
-
-            with col2:
-
-                metric_card(
-                    "Gap Fraction",
-                    results["Gap Fraction"]
-                )
-
-            with col3:
-
-                metric_card(
-                    "Optical PAI Estimate",
-                    results["Optical PAI Estimate"]
-                )
-
-            st.subheader("Green Pixel Segmentation")
-
-            st.image(
-                mask,
-                caption="Detected Green Canopy",
-                use_container_width=True
-            )
-
-            st.warning(
-                """
-                Optical PAI is a simplified image-based estimate.
-                It is not equivalent to direct LAI measurement.
-                Canopy geometry, leaf angle distribution,
-                illumination and camera position affect the result.
-                """
-            )
-
-
-# =========================================================
-# RESEARCH DATA PAGE
-# =========================================================
-
-elif page == "Research Data":
-
-    st.title("📊 Research Data")
-
-    if len(st.session_state.measurements) == 0:
-
-        st.info(
-            "No leaf measurements available yet."
-        )
 
     else:
 
@@ -1353,34 +981,28 @@ elif page == "Research Data":
                 marker="o"
             )
 
-            ax.set_xlabel(
-                "Measurement Number"
-            )
-
-            ax.set_ylabel(
-                "Leaf Area (mm²)"
-            )
-
-            ax.set_title(
-                "Leaf Area Measurements"
-            )
-
+            ax.set_xlabel("Measurement Number")
+            ax.set_ylabel("Leaf Area (mm²)")
+            ax.set_title("Leaf Area Measurements")
             ax.grid(True)
 
             st.pyplot(fig)
-
             plt.close(fig)
+
+        # CSV DOWNLOAD
 
         csv_data = df.to_csv(
             index=False
         ).encode("utf-8")
 
         st.download_button(
-            "Download CSV",
+            "⬇️ Download CSV",
             data=csv_data,
             file_name="AgriPheno_Research_Data.csv",
             mime="text/csv"
         )
+
+        # EXCEL DOWNLOAD
 
         excel_buffer = io.BytesIO()
 
@@ -1396,17 +1018,16 @@ elif page == "Research Data":
             )
 
         st.download_button(
-            "Download Excel",
+            "⬇️ Download Excel",
             data=excel_buffer.getvalue(),
             file_name="AgriPheno_Research_Data.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
 
-        if st.button(
-            "Clear Research Data"
-        ):
+        if st.button("Clear Research Data"):
 
             st.session_state.measurements = []
+            st.session_state.leaf_results = None
 
             st.rerun()
 
@@ -1457,9 +1078,7 @@ elif page == "AI Report":
 
                     client = OpenAI(
                         api_key=api_key,
-                        base_url=(
-                            "https://api.groq.com/openai/v1"
-                        )
+                        base_url="https://api.groq.com/openai/v1"
                     )
 
                     prompt = f"""
@@ -1480,6 +1099,7 @@ elif page == "AI Report":
                     6. Recommendations for further validation
 
                     Important:
+
                     Do not claim that DGCI is SPAD.
                     Do not infer actual chlorophyll concentration.
                     Do not invent experimental results.
@@ -1515,7 +1135,7 @@ elif page == "AI Report":
                     st.markdown(report)
 
                     st.download_button(
-                        "Download Report",
+                        "⬇️ Download Report",
                         data=report,
                         file_name="AgriPheno_AI_Report.txt",
                         mime="text/plain"
