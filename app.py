@@ -44,7 +44,7 @@ app_mode = st.sidebar.selectbox(
     ],
 )
 
-# Calibration controls
+# Calibration & alignment controls
 st.sidebar.markdown("### Calibration")
 marker_spacing_cm = st.sidebar.number_input(
     "Marker Ring Diameter / Span (cm)",
@@ -52,6 +52,18 @@ marker_spacing_cm = st.sidebar.number_input(
     max_value=100.0,
     value=20.0,
     step=0.5,
+)
+calibration_multiplier = st.sidebar.number_input(
+    "Scale Correction Factor (cm/px multiplier)",
+    min_value=0.1,
+    max_value=5.0,
+    value=1.0,
+    step=0.01,
+    help="Use e.g. sqrt(16.08 / 26.88) only after verifying physical marker spacing.",
+)
+perimeter_mode = st.sidebar.selectbox(
+    "Perimeter Calculation",
+    ["Outer Contours Only (Petiole-style)", "Outer + Inner Holes"],
 )
 ignore_overlay_halo = st.sidebar.checkbox(
     "Exclude Petiole-style Lime Halo / Badge", value=True
@@ -113,17 +125,17 @@ def estimate_scale_from_markers(bgr_img, fallback_span_cm=20.0):
         contours, _ = cv2.findContours(
             thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
-        min_area = (min(h, w) * 0.012) ** 2
-        max_area = (min(h, w) * 0.08) ** 2
+        min_area = (min(h, w) * 0.01) ** 2
+        max_area = (min(h, w) * 0.10) ** 2
         centers = []
         for cnt in contours:
             area = cv2.contourArea(cnt)
             if min_area <= area <= max_area:
                 x, y, bw, bh = cv2.boundingRect(cnt)
                 aspect = bw / float(bh) if bh else 0
-                if 0.7 <= aspect <= 1.35:
+                if 0.65 <= aspect <= 1.4:
                     mx, my = x + bw / 2.0, y + bh / 2.0
-                    if np.hypot(mx - cx, my - cy) > min(h, w) * 0.16:
+                    if np.hypot(mx - cx, my - cy) > min(h, w) * 0.14:
                         centers.append((mx, my))
 
     if len(centers) >= 3:
@@ -204,9 +216,10 @@ if app_mode == "1. Leaf Analysis & Morphometry":
     with col2:
         st.subheader("Telemetry & Measurements")
 
-        cm_per_pixel, detected_markers = estimate_scale_from_markers(
+        base_cm_per_pixel, detected_markers = estimate_scale_from_markers(
             img, fallback_span_cm=marker_spacing_cm
         )
+        cm_per_pixel = base_cm_per_pixel * calibration_multiplier
         leaf_mask = segment_true_leaf(img, remove_halo=ignore_overlay_halo)
 
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
@@ -220,10 +233,24 @@ if app_mode == "1. Leaf Analysis & Morphometry":
             combined_mask = np.isin(labels, valid_labels).astype(np.uint8) * 255
             pixel_area = float(np.sum(combined_mask > 0))
 
-            contours, _ = cv2.findContours(
-                combined_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
-            )
-            pixel_perim = float(sum(cv2.arcLength(cnt, True) for cnt in contours))
+            if perimeter_mode == "Outer Contours Only (Petiole-style)":
+                contours, hierarchy = cv2.findContours(
+                    combined_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
+                )
+                if hierarchy is not None:
+                    outer_indices = [
+                        i for i, h_row in enumerate(hierarchy[0]) if h_row[3] == -1
+                    ]
+                    pixel_perim = float(
+                        sum(cv2.arcLength(contours[i], True) for i in outer_indices)
+                    )
+                else:
+                    pixel_perim = 0.0
+            else:
+                contours, _ = cv2.findContours(
+                    combined_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
+                )
+                pixel_perim = float(sum(cv2.arcLength(cnt, True) for cnt in contours))
 
             area_cm2 = pixel_area * (cm_per_pixel**2)
             perim_cm = pixel_perim * cm_per_pixel
