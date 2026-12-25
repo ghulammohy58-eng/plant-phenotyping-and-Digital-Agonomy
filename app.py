@@ -1,419 +1,1042 @@
+
 import os
+import io
 import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
+import matplotlib.pyplot as plt
+from datetime import datetime
 from openai import OpenAI
 
 try:
     from streamlit_image_coordinates import streamlit_image_coordinates
-    HAS_IMAGE_CLICK = True
+    HAS_CLICK = True
 except ImportError:
-    HAS_IMAGE_CLICK = False
+    HAS_CLICK = False
+
+
+# =====================================================
+# 1. APP CONFIGURATION
+# =====================================================
 
 st.set_page_config(
-    page_title="AgriPheno Pro | Leaf Morphometry",
+    page_title="AgriPheno Pro | Research Edition",
     page_icon="🌿",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded"
 )
 
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background: radial-gradient(circle at top left, #0f241d 0%, #070c12 55%, #05080d 100%);
-        color: #eef6f2;
-    }
-    section[data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #0b1915 0%, #081018 100%);
-        border-right: 1px solid rgba(52, 211, 153, 0.18);
-    }
-    h1, h2, h3 {
-        color: #34d399 !important;
-        letter-spacing: -0.02em;
-    }
-    .hero-banner {
-        background: linear-gradient(135deg, rgba(16, 185, 129, 0.16), rgba(14, 116, 144, 0.12));
-        border: 1px solid rgba(52, 211, 153, 0.30);
-        border-radius: 16px;
-        padding: 18px 22px;
-        margin-bottom: 16px;
-    }
-    div[data-testid="stMetric"] {
-        background: rgba(15, 23, 42, 0.78);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 14px;
-        padding: 14px 16px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+st.markdown("""
+<style>
+.stApp {
+    background:
+    radial-gradient(circle at 10% 0%, #123326 0%, transparent 35%),
+    linear-gradient(135deg,#07110e,#0b1420 65%,#080d14);
+    color: #ecfdf5;
+}
+section[data-testid="stSidebar"] {
+    background: linear-gradient(180deg,#0b1c16,#101827);
+    border-right: 1px solid #24503e;
+}
+h1,h2,h3 {color:#34d399 !important;}
+.hero {
+    padding: 25px;
+    border-radius: 18px;
+    background: linear-gradient(120deg,
+    rgba(16,185,129,.20),rgba(14,116,144,.12));
+    border: 1px solid rgba(52,211,153,.35);
+    margin-bottom: 20px;
+}
+div[data-testid="stMetric"] {
+    background: rgba(16,35,30,.85);
+    border: 1px solid rgba(52,211,153,.2);
+    padding: 15px;
+    border-radius: 14px;
+}
+.stButton button {
+    border-radius: 10px;
+    font-weight: 600;
+}
+</style>
+""", unsafe_allow_html=True)
 
-groq_api_key = os.environ.get("GROQ_API_KEY", "")
+
+# =====================================================
+# 2. API CONFIGURATION
+# =====================================================
+
+api_key = os.getenv("GROQ_API_KEY", "")
+
+try:
+    api_key = st.secrets.get("GROQ_API_KEY", api_key)
+except Exception:
+    pass
+
 client = (
-    OpenAI(api_key=groq_api_key, base_url="https://api.groq.com/openai/v1")
-    if groq_api_key
-    else None
-)
-
-st.sidebar.title("🌿 AgriPheno Pro")
-st.sidebar.caption("Trifoliate Leaf & Field Phenotyping")
-st.sidebar.markdown("---")
-
-app_mode = st.sidebar.radio(
-    "Workspace",
-    [
-        "1. Leaf Analysis & Morphometry",
-        "2. Canopy Cover & PAI / LAI",
-        "3. Field Data Logger & AI Report",
-    ],
-)
-
-st.sidebar.markdown("### Calibration")
-ref_span_cm = st.sidebar.number_input(
-    "Reference Span (cm)", min_value=1.0, max_value=100.0, value=12.0, step=0.5
-)
-auto_marker_scale = st.sidebar.checkbox("Auto-detect outer markers", value=True)
-exclude_halo = st.sidebar.checkbox("Exclude Petiole lime halo & badge", value=True)
-perimeter_mode = st.sidebar.selectbox(
-    "Perimeter Basis",
-    ["Outer Contours Only", "Outer + Inner Holes"],
-)
-include_all_leaflets = st.sidebar.checkbox(
-    "Include all touching/nearby leaflets (trifoliate)", value=True
+    OpenAI(
+        api_key=api_key,
+        base_url="https://api.groq.com/openai/v1"
+    ) if api_key else None
 )
 
 
-def detect_outer_marker_span_px(bgr_img):
-    gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    cx, cy = w * 0.5, h * 0.5
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    bw = cv2.adaptiveThreshold(
-        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 10
+# =====================================================
+# 3. SESSION STATE
+# =====================================================
+
+defaults = {
+    "records": [],
+    "active_image": None,
+    "active_name": None,
+    "leaf_mask": None,
+    "leaf_result": None,
+    "analysis_image": None,
+    "selected_point": None
+}
+
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+# =====================================================
+# 4. IMAGE PROCESSING FUNCTIONS
+# =====================================================
+
+def read_image(upload):
+    data = np.frombuffer(upload.getvalue(), np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def resize_image(img, max_width=1600):
+    h, w = img.shape[:2]
+
+    if w > max_width:
+        ratio = max_width / w
+        img = cv2.resize(
+            img,
+            (max_width, int(h * ratio)),
+            interpolation=cv2.INTER_AREA
+        )
+
+    return img
+
+
+def get_green_mask(img):
+    """
+    Combines HSV green detection and Excess Green.
+    Thresholds should be adjusted for lighting and crop.
+    """
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+    h = hsv[:, :, 0]
+    s = hsv[:, :, 1]
+    v = hsv[:, :, 2]
+
+    hsv_mask = (
+        (h >= 25) &
+        (h <= 100) &
+        (s >= 35) &
+        (v >= 25)
     )
-    contours, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    centers = []
-    min_side = min(h, w) * 0.025
-    max_side = min(h, w) * 0.14
-    for cnt in contours:
-        x, y, cw, ch = cv2.boundingRect(cnt)
-        if min_side <= cw <= max_side and min_side <= ch <= max_side:
-            ratio = cw / float(ch)
-            if (
-                0.7 <= ratio <= 1.4
-                and np.hypot((x + cw / 2) - cx, (y + ch / 2) - cy) > min(h, w) * 0.15
-            ):
-                centers.append((x + cw / 2.0, y + ch / 2.0))
-    if len(centers) >= 4:
-        pts = np.array(centers, dtype=np.float32)
-        dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1)
-        vals = dists[dists > 0]
-        return float(np.percentile(vals, 85)), len(centers)
-    return None, 0
 
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(float)
 
-def segment_leaf_boundary(bgr_img, remove_halo=True, click_xy=None, trifoliate=True):
-    hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = cv2.split(hsv)
+    r = rgb[:, :, 0]
+    g = rgb[:, :, 1]
+    b = rgb[:, :, 2]
 
-    mask = (
-        (h_ch >= 26)
-        & (h_ch <= 95)
-        & (s_ch >= 40)
-        & (v_ch >= 30)
-        & (v_ch <= 225)
-    ).astype(np.uint8) * 255
+    exg = 2 * g - r - b
 
-    if remove_halo:
-        halo = (
-            (h_ch >= 22) & (h_ch <= 48) & (s_ch >= 115) & (v_ch >= 180)
-        ).astype(np.uint8) * 255
-        halo = cv2.dilate(halo, np.ones((9, 9), np.uint8), iterations=1)
-        mask = cv2.bitwise_and(mask, cv2.bitwise_not(halo))
+    exg_mask = exg > 15
 
-        gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
-        badge = (gray > 205).astype(np.uint8) * 255
-        mask = cv2.bitwise_and(mask, cv2.bitwise_not(badge))
+    mask = (hsv_mask & exg_mask).astype(np.uint8) * 255
 
-    kernel = np.ones((3, 3), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+    kernel = np.ones((5, 5), np.uint8)
 
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        mask, connectivity=8
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_OPEN, kernel
     )
-    valid = [i for i in range(1, num_labels) if stats[i, cv2.CC_STAT_AREA] >= 120]
+
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, kernel
+    )
+
+    return mask, exg
+
+
+def get_selected_component(mask, point=None):
+    count, labels, stats, centroids = (
+        cv2.connectedComponentsWithStats(mask, 8)
+    )
+
+    valid = [
+        i for i in range(1, count)
+        if stats[i, cv2.CC_STAT_AREA] >= 100
+    ]
+
     if not valid:
         return np.zeros_like(mask)
 
-    # If the user clicked on the photo, isolate ONLY the clicked leaf (and nearby leaflets if trifoliate)
-    if click_xy is not None:
-        cx, cy = int(click_xy[0]), int(click_xy[1])
+    if point is None:
+        selected = max(
+            valid,
+            key=lambda i: stats[i, cv2.CC_STAT_AREA]
+        )
+    else:
+        x, y = point
         h, w = mask.shape
-        cx = max(0, min(w - 1, cx))
-        cy = max(0, min(h - 1, cy))
 
-        target_label = int(labels[cy, cx])
-        if target_label not in valid:
-            # Find nearest valid leaf component to the click point
-            target_label = min(
+        x = np.clip(int(x), 0, w - 1)
+        y = np.clip(int(y), 0, h - 1)
+
+        label = labels[y, x]
+
+        if label in valid:
+            selected = label
+        else:
+            selected = min(
                 valid,
-                key=lambda i: np.hypot(centroids[i][0] - cx, centroids[i][1] - cy),
+                key=lambda i: np.hypot(
+                    centroids[i][0] - x,
+                    centroids[i][1] - y
+                )
             )
 
-        if trifoliate:
-            tx, ty = centroids[target_label]
-            max_dist = min(h, w) * 0.28
-            keep = [
-                i
-                for i in valid
-                if np.hypot(centroids[i][0] - tx, centroids[i][1] - ty) <= max_dist
-            ]
-        else:
-            keep = [target_label]
-    else:
-        keep = valid
-
-    return np.isin(labels, keep).astype(np.uint8) * 255
+    return (labels == selected).astype(np.uint8) * 255
 
 
-def analyze_leaf(bgr_img, cm_per_px, perim_mode, click_xy=None):
-    mask = segment_leaf_boundary(
-        bgr_img,
-        remove_halo=exclude_halo,
-        click_xy=click_xy,
-        trifoliate=include_all_leaflets,
+# =====================================================
+# 5. LEAF MORPHOMETRY
+# =====================================================
+
+def analyze_leaf(img, cm_per_pixel, point=None):
+
+    green_mask, exg = get_green_mask(img)
+
+    leaf_mask = get_selected_component(
+        green_mask, point
     )
-    annotated = bgr_img.copy()
 
-    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
-    if contours:
-        # Draw crisp boundary strictly along the leaf edges
-        cv2.drawContours(annotated, contours, -1, (0, 255, 170), 3)
+    contours, _ = cv2.findContours(
+        leaf_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
 
-    pixel_area = float(np.sum(mask > 0))
-    if contours and hierarchy is not None:
-        if perim_mode == "Outer Contours Only":
-            outer_idx = [i for i, row in enumerate(hierarchy[0]) if row[3] == -1]
-            pixel_perim = float(sum(cv2.arcLength(contours[i], True) for i in outer_idx))
-        else:
-            pixel_perim = float(sum(cv2.arcLength(c, True) for c in contours))
-    else:
-        pixel_perim = 0.0
+    if not contours:
+        return None, None, None
 
-    ys, xs = np.where(mask > 0)
-    if len(xs) > 0:
-        rect = cv2.minAreaRect(np.column_stack([xs, ys]).astype(np.float32))
-        (_, _), (rw, rh), _ = rect
-        length_cm = max(rw, rh) * cm_per_px
-        width_cm = min(rw, rh) * cm_per_px
-    else:
-        length_cm = width_cm = 0.0
+    contour = max(contours, key=cv2.contourArea)
 
-    area_cm2 = pixel_area * (cm_per_px**2)
-    perim_cm = pixel_perim * cm_per_px
+    pixel_area = cv2.contourArea(contour)
+    pixel_perimeter = cv2.arcLength(contour, True)
 
-    hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
-    H = hsv[:, :, 0].astype(float) / 180.0
-    S = hsv[:, :, 1].astype(float) / 255.0
-    V = hsv[:, :, 2].astype(float) / 255.0
-    dgci = ((H - 0.167) / 0.167 + (1.0 - S) + (1.0 - V)) / 3.0
-    leaf_bool = mask > 0
-    mean_dgci = float(np.mean(dgci[leaf_bool])) if np.any(leaf_bool) else 0.0
-    dgci_pct = mean_dgci * 100.0
-    est_spad = max(15.0, min(65.0, dgci_pct * 0.9 + 10.0))
+    rect = cv2.minAreaRect(contour)
 
-    return annotated, {
-        "Leaf Area (cm²)": round(area_cm2, 2),
-        "Leaf Perimeter (cm)": round(perim_cm, 2),
+    _, (rw, rh), angle = rect
+
+    length_px = max(rw, rh)
+    width_px = min(rw, rh)
+
+    area_cm2 = pixel_area * cm_per_pixel ** 2
+    perimeter_cm = pixel_perimeter * cm_per_pixel
+    length_cm = length_px * cm_per_pixel
+    width_cm = width_px * cm_per_pixel
+
+    aspect_ratio = (
+        length_px / width_px if width_px > 0 else 0
+    )
+
+    circularity = (
+        4 * np.pi * pixel_area / pixel_perimeter ** 2
+        if pixel_perimeter > 0 else 0
+    )
+
+    hull = cv2.convexHull(contour)
+    hull_area = cv2.contourArea(hull)
+
+    solidity = (
+        pixel_area / hull_area if hull_area > 0 else 0
+    )
+
+    # Color analysis only within segmented leaf
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    selected = leaf_mask > 0
+
+    mean_hsv = np.mean(
+        hsv[selected], axis=0
+    )
+
+    mean_rgb = np.mean(
+        rgb[selected], axis=0
+    )
+
+    exg_mean = float(np.mean(exg[selected]))
+
+    # DGCI: normalized color index
+    H = hsv[:, :, 0].astype(float) / 180
+    S = hsv[:, :, 1].astype(float) / 255
+    V = hsv[:, :, 2].astype(float) / 255
+
+    dgci = (
+        ((H - 0.167) / 0.167)
+        + (1 - S)
+        + (1 - V)
+    ) / 3
+
+    dgci_mean = float(np.mean(dgci[selected]))
+
+    # Visual yellow/brown pixel estimates
+    yellow = (
+        (hsv[:, :, 0] >= 15) &
+        (hsv[:, :, 0] <= 35) &
+        (hsv[:, :, 1] >= 35) &
+        selected
+    )
+
+    brown = (
+        (hsv[:, :, 0] >= 5) &
+        (hsv[:, :, 0] <= 25) &
+        (hsv[:, :, 1] >= 45) &
+        (hsv[:, :, 2] < 160) &
+        selected
+    )
+
+    yellow_pct = np.sum(yellow) / max(np.sum(selected), 1) * 100
+    brown_pct = np.sum(brown) / max(np.sum(selected), 1) * 100
+
+    annotated = img.copy()
+
+    cv2.drawContours(
+        annotated, [contour], -1, (0, 255, 170), 3
+    )
+
+    # Centroid
+    M = cv2.moments(contour)
+
+    if M["m00"] != 0:
+        cx = int(M["m10"] / M["m00"])
+        cy = int(M["m01"] / M["m00"])
+
+        cv2.circle(
+            annotated, (cx, cy), 6, (255, 0, 0), -1
+        )
+
+    metrics = {
+        "Leaf Area (cm2)": round(area_cm2, 2),
+        "Perimeter (cm)": round(perimeter_cm, 2),
         "Length (cm)": round(length_cm, 2),
         "Width (cm)": round(width_cm, 2),
-        "DGCI": round(mean_dgci, 4),
-        "DGCI (%)": round(dgci_pct, 1),
-        "Estimated SPAD": round(est_spad, 1),
+        "Aspect Ratio": round(aspect_ratio, 3),
+        "Circularity": round(circularity, 3),
+        "Solidity": round(solidity, 3),
+        "Mean Red": round(mean_rgb[0], 2),
+        "Mean Green": round(mean_rgb[1], 2),
+        "Mean Blue": round(mean_rgb[2], 2),
+        "Mean Hue": round(float(mean_hsv[0]), 2),
+        "Mean Saturation": round(float(mean_hsv[1]), 2),
+        "Mean Brightness": round(float(mean_hsv[2]), 2),
+        "Excess Green": round(exg_mean, 2),
+        "DGCI": round(dgci_mean, 4),
+        "Yellow Area (%)": round(yellow_pct, 2),
+        "Brown Area (%)": round(brown_pct, 2)
+    }
+
+    return annotated, leaf_mask, metrics
+
+
+# =====================================================
+# 6. CANOPY ANALYSIS
+# =====================================================
+
+def analyze_canopy(img, k_value):
+
+    mask, exg = get_green_mask(img)
+
+    total_pixels = mask.size
+    green_pixels = np.sum(mask > 0)
+
+    canopy_cover = (
+        green_pixels / total_pixels * 100
+    )
+
+    gap_fraction = 1 - canopy_cover / 100
+
+    if 0 < gap_fraction < 1:
+        pai = -np.log(gap_fraction) / k_value
+    else:
+        pai = 0 if gap_fraction >= 1 else float("inf")
+
+    output = img.copy()
+
+    output[mask > 0] = (
+        output[mask > 0] * 0.45 +
+        np.array([0, 255, 100]) * 0.55
+    ).astype(np.uint8)
+
+    return output, mask, {
+        "Canopy Cover (%)": round(canopy_cover, 2),
+        "Gap Fraction": round(gap_fraction, 4),
+        "Optical PAI Estimate": round(pai, 3),
+        "Green Pixels (%)": round(canopy_cover, 2),
+        "Extinction Coefficient": k_value
     }
 
 
-def to_png_bytes(bgr_img):
-    ok, buf = cv2.imencode(".png", bgr_img)
-    return buf.tobytes() if ok else b""
+# =====================================================
+# 7. VISUALIZATION
+# =====================================================
 
+def show_color_chart(metrics):
 
-if "active_img" not in st.session_state:
-    st.session_state["active_img"] = None
-if "active_img_id" not in st.session_state:
-    st.session_state["active_img_id"] = None
-if "selected_leaf" not in st.session_state:
-    st.session_state["selected_leaf"] = False
-if "click_xy" not in st.session_state:
-    st.session_state["click_xy"] = None
-if "records" not in st.session_state:
-    st.session_state["records"] = []
+    values = [
+        metrics["Mean Red"],
+        metrics["Mean Green"],
+        metrics["Mean Blue"]
+    ]
 
-if app_mode == "1. Leaf Analysis & Morphometry":
-    st.markdown(
-        """
-        <div class="hero-banner">
-            <h1 style="margin:0;">🌿 Leaf Analysis & Morphometry Suite</h1>
-            <p style="margin:6px 0 0 0;color:#cbd5e1;">Upload or capture a leaf photo, then <strong>click on the leaf</strong> to outline its exact boundary and reveal measurements.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    fig, ax = plt.subplots(figsize=(6, 3))
+
+    ax.bar(
+        ["Red", "Green", "Blue"],
+        values
     )
 
-    source_mode = st.radio("Select Source", ["Live", "Photo"], horizontal=True)
-    captured = None
-    if source_mode == "Live":
-        captured = st.camera_input("Take live leaf photo")
+    ax.set_title("Mean Leaf RGB Profile")
+    ax.set_ylabel("Mean Pixel Intensity")
+    ax.set_ylim(0, 255)
+
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+def show_comparison(df):
+
+    if len(df) < 2:
+        st.info("Add at least two samples for comparison.")
+        return
+
+    fig, ax = plt.subplots(figsize=(9, 4))
+
+    ax.plot(
+        df.index + 1,
+        df["Leaf Area (cm2)"],
+        marker="o",
+        label="Leaf Area"
+    )
+
+    ax.set_xlabel("Sample")
+    ax.set_ylabel("Leaf Area (cm²)")
+    ax.set_title("Leaf Area Comparison")
+    ax.legend()
+
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+# =====================================================
+# 8. SIDEBAR
+# =====================================================
+
+st.sidebar.title("🌿 AgriPheno Pro")
+
+st.sidebar.caption(
+    "Digital Plant Phenotyping | Research Edition"
+)
+
+st.sidebar.markdown("---")
+
+mode = st.sidebar.radio(
+    "WORKSPACE",
+    [
+        "Dashboard",
+        "Leaf Morphometry",
+        "Canopy Analysis",
+        "Research Data",
+        "AI Agronomic Report"
+    ]
+)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Research Configuration")
+
+project = st.sidebar.text_input(
+    "Project Name",
+    "Plant Phenotyping Experiment"
+)
+
+crop = st.sidebar.selectbox(
+    "Crop",
+    [
+        "Wheat", "Rice", "Maize",
+        "Cotton", "Soybean",
+        "Mungbean", "Clusterbean",
+        "Other"
+    ]
+)
+
+treatment = st.sidebar.text_input(
+    "Treatment",
+    "T1"
+)
+
+replication = st.sidebar.text_input(
+    "Replication",
+    "R1"
+)
+
+sample_id = st.sidebar.text_input(
+    "Sample ID",
+    "S01"
+)
+
+st.sidebar.markdown("---")
+st.sidebar.caption(
+    "Developed for digital agronomy research."
+)
+
+
+# =====================================================
+# 9. IMAGE UPLOAD
+# =====================================================
+
+def image_input():
+
+    source = st.radio(
+        "Image Source",
+        ["Gallery Upload", "Live Camera"],
+        horizontal=True
+    )
+
+    if source == "Live Camera":
+        upload = st.camera_input("Capture plant image")
     else:
-        captured = st.file_uploader(
-            "Choose photo from gallery", type=["jpg", "jpeg", "png", "webp"]
+        upload = st.file_uploader(
+            "Upload plant image",
+            type=["jpg", "jpeg", "png", "webp"]
         )
 
-    if captured is not None:
-        img_id = f"{source_mode}_{captured.name}_{len(captured.getvalue())}"
-        if st.session_state["active_img_id"] != img_id:
-            raw_bytes = np.asarray(bytearray(captured.getvalue()), dtype=np.uint8)
-            decoded = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
-            if decoded is not None:
-                st.session_state["active_img"] = decoded
-                st.session_state["active_img_id"] = img_id
-                # Reset results until the user clicks on the new photo
-                st.session_state["selected_leaf"] = False
-                st.session_state["click_xy"] = None
+    if upload is not None:
 
-    img = st.session_state["active_img"]
-    if img is None:
-        st.info("Select **Live** to capture a leaf or **Photo** to choose an existing image from your gallery.")
-    elif not st.session_state["selected_leaf"]:
-        st.warning("👆 **Click directly on the leaf in the photo below** to draw the boundary marker and calculate measurements.")
-        rgb_preview = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        image_id = (
+            upload.name + str(len(upload.getvalue()))
+        )
 
-        if HAS_IMAGE_CLICK:
-            coords = streamlit_image_coordinates(rgb_preview, key=f"pick_{st.session_state['active_img_id']}")
+        if st.session_state.active_name != image_id:
+
+            img = read_image(upload)
+
+            if img is not None:
+
+                img = resize_image(img)
+
+                st.session_state.active_image = img
+                st.session_state.active_name = image_id
+                st.session_state.leaf_result = None
+                st.session_state.analysis_image = None
+
+    return st.session_state.active_image
+
+
+# =====================================================
+# 10. DASHBOARD
+# =====================================================
+
+if mode == "Dashboard":
+
+    st.markdown("""
+    <div class="hero">
+        <h1>🌿 AgriPheno Pro</h1>
+        <h3 style="color:#d1fae5 !important">
+        Intelligent Plant Phenotyping Platform
+        </h3>
+        <p>
+        Computer Vision | Leaf Morphometry |
+        Canopy Analysis | Digital Agronomy
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    df = pd.DataFrame(st.session_state.records)
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("Total Samples", len(df))
+
+    if not df.empty:
+        b.metric(
+            "Average Leaf Area",
+            f"{df['Leaf Area (cm2)'].mean():.2f} cm²"
+        )
+        c.metric(
+            "Average Length",
+            f"{df['Length (cm)'].mean():.2f} cm"
+        )
+        d.metric(
+            "Average Width",
+            f"{df['Width (cm)'].mean():.2f} cm"
+        )
+    else:
+        b.metric("Average Leaf Area", "--")
+        c.metric("Average Length", "--")
+        d.metric("Average Width", "--")
+
+    st.markdown("### Research Modules")
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.info("🌱 Leaf Morphometry\n\nLeaf measurements and shape analysis.")
+
+    c2.info("🌾 Canopy Analysis\n\nGreen cover and optical PAI.")
+
+    c3.info("📊 Research Analytics\n\nSample records and comparisons.")
+
+
+# =====================================================
+# 11. LEAF MORPHOMETRY
+# =====================================================
+
+elif mode == "Leaf Morphometry":
+
+    st.title("🌿 Advanced Leaf Morphometry")
+
+    img = image_input()
+
+    if img is not None:
+
+        st.markdown("### Calibration")
+
+        col1, col2 = st.columns(2)
+
+        reference_cm = col1.number_input(
+            "Known reference length (cm)",
+            min_value=0.1,
+            value=5.0,
+            step=0.5
+        )
+
+        reference_px = col2.number_input(
+            "Reference length in image (pixels)",
+            min_value=1.0,
+            value=500.0,
+            step=10.0,
+            help="Enter the pixel distance corresponding to your physical reference."
+        )
+
+        cm_per_pixel = reference_cm / reference_px
+
+        st.caption(
+            f"Calibration: {cm_per_pixel:.6f} cm/pixel"
+        )
+
+        st.markdown("### Select Leaf")
+
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+        point = None
+
+        if HAS_CLICK:
+
+            coords = streamlit_image_coordinates(
+                rgb,
+                key="leaf_click"
+            )
+
             if coords is not None:
-                st.session_state["click_xy"] = (coords["x"], coords["y"])
-                st.session_state["selected_leaf"] = True
-                st.rerun()
-        else:
-            st.image(rgb_preview, caption="Uploaded Photo (Waiting for your click)", use_container_width=True)
-            if st.button("✅ Click / Analyze This Leaf", use_container_width=True):
-                h, w = img.shape[:2]
-                st.session_state["click_xy"] = (w // 2, h // 2)
-                st.session_state["selected_leaf"] = True
-                st.rerun()
-    else:
-        detected_span_px, marker_count = (
-            detect_outer_marker_span_px(img) if auto_marker_scale else (None, 0)
-        )
-        h, w = img.shape[:2]
-        fallback_span_px = min(h, w) * 0.73
-        span_px = detected_span_px if detected_span_px else fallback_span_px
-        cm_per_px = ref_span_cm / max(span_px, 1.0)
-
-        annotated, metrics = analyze_leaf(
-            img, cm_per_px, perimeter_mode, click_xy=st.session_state["click_xy"]
-        )
-
-        col_img, col_stats = st.columns([1.25, 1])
-        with col_img:
-            st.image(
-                cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
-                caption="Leaf Edge Boundary Marker",
-                use_container_width=True,
-            )
-            btn_c1, btn_c2 = st.columns(2)
-            png_bytes = to_png_bytes(annotated)
-            if png_bytes:
-                btn_c1.download_button(
-                    "💾 Save to Gallery / Downloads",
-                    data=png_bytes,
-                    file_name="agripheno_leaf_boundary.png",
-                    mime="image/png",
-                    use_container_width=True,
+                point = (
+                    coords["x"],
+                    coords["y"]
                 )
-            if btn_c2.button("🔄 Pick Another Point", use_container_width=True):
-                st.session_state["selected_leaf"] = False
-                st.session_state["click_xy"] = None
+                st.caption(
+                    f"Selected pixel: {point}"
+                )
+        else:
+            st.warning(
+                "Install streamlit-image-coordinates for "
+                "direct leaf selection. The largest green "
+                "component will be selected automatically."
+            )
+
+        if st.button(
+            "🔬 Analyze Leaf",
+            use_container_width=True
+        ):
+
+            annotated, mask, metrics = analyze_leaf(
+                img,
+                cm_per_pixel,
+                point
+            )
+
+            if metrics is not None:
+
+                st.session_state.leaf_result = metrics
+                st.session_state.analysis_image = annotated
+                st.session_state.leaf_mask = mask
+
                 st.rerun()
 
-        with col_stats:
-            st.subheader("Telemetry & Measurements")
-            scale_src = "Auto Markers" if detected_span_px else "Image Ratio Ref"
-            st.caption(f"Markers: {marker_count} | Scale: {cm_per_px:.4f} cm/px ({scale_src})")
+            else:
+                st.error(
+                    "No leaf detected. Improve image lighting "
+                    "or background contrast and try again."
+                )
 
-            m1, m2 = st.columns(2)
-            m1.metric("Leaf Area", f"{metrics['Leaf Area (cm²)']:.2f} cm²")
-            m2.metric("Leaf Perimeter", f"{metrics['Leaf Perimeter (cm)']:.2f} cm")
+        if st.session_state.leaf_result is not None:
 
-            m3, m4 = st.columns(2)
+            metrics = st.session_state.leaf_result
+
+            st.markdown("---")
+            st.subheader("Analysis Results")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+                st.image(
+                    cv2.cvtColor(
+                        st.session_state.analysis_image,
+                        cv2.COLOR_BGR2RGB
+                    ),
+                    caption="Detected Leaf Boundary"
+                )
+
+            with col2:
+                st.image(
+                    st.session_state.leaf_mask,
+                    caption="Binary Segmentation Mask"
+                )
+
+            m1, m2, m3 = st.columns(3)
+
+            m1.metric(
+                "Leaf Area",
+                f"{metrics['Leaf Area (cm2)']:.2f} cm²"
+            )
+
+            m2.metric(
+                "Length",
+                f"{metrics['Length (cm)']:.2f} cm"
+            )
+
             m3.metric(
-                "Leaf Length × Width",
-                f"{metrics['Length (cm)']:.2f} × {metrics['Width (cm)']:.2f} cm",
+                "Width",
+                f"{metrics['Width (cm)']:.2f} cm"
             )
+
+            m4, m5, m6 = st.columns(3)
+
             m4.metric(
-                "Dark Green Color Index",
-                f"{metrics['DGCI']:.4f} ({metrics['DGCI (%)']:.1f}%)",
+                "Perimeter",
+                f"{metrics['Perimeter (cm)']:.2f} cm"
             )
 
-            st.metric("Estimated SPAD Chlorophyll", f"{metrics['Estimated SPAD']:.1f}")
+            m5.metric(
+                "Circularity",
+                metrics["Circularity"]
+            )
 
-            if st.button("📌 Log Measurement to Session", use_container_width=True):
-                st.session_state["records"].append({"Source": source_mode, **metrics})
-                st.success("Measurement logged.")
+            m6.metric(
+                "Solidity",
+                metrics["Solidity"]
+            )
 
-elif app_mode == "2. Canopy Cover & PAI / LAI":
-    st.title("🌾 Canopy Cover & LAI Inversion")
-    img = st.session_state["active_img"]
-    if img is None:
-        st.info("Capture or upload a leaf/canopy image in **Leaf Analysis & Morphometry** first.")
-    else:
-        crop_type = st.selectbox(
-            "Crop Type", ["Maize", "Wheat", "Rice", "Soybean / Cotton", "Sugarcane"]
+            st.markdown("### Leaf Color Profile")
+
+            show_color_chart(metrics)
+
+            st.dataframe(
+                pd.DataFrame(
+                    metrics.items(),
+                    columns=["Parameter", "Value"]
+                ),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if st.button("Save Sample to Research Data"):
+
+                record = {
+                    "Date": datetime.now().strftime(
+                        "%Y-%m-%d %H:%M"
+                    ),
+                    "Project": project,
+                    "Crop": crop,
+                    "Treatment": treatment,
+                    "Replication": replication,
+                    "Sample ID": sample_id,
+                    "Calibration (cm/px)": cm_per_pixel,
+                    **metrics
+                }
+
+                st.session_state.records.append(record)
+
+                st.success("Sample saved successfully!")
+
+
+# =====================================================
+# 12. CANOPY ANALYSIS
+# =====================================================
+
+elif mode == "Canopy Analysis":
+
+    st.title("🌾 Canopy Cover & Optical PAI")
+
+    img = image_input()
+
+    if img is not None:
+
+        st.info(
+            "Use a representative downward-looking canopy "
+            "image with consistent lighting and exposure."
         )
-        k_map = {"Maize": 0.5, "Wheat": 0.45, "Rice": 0.5, "Soybean / Cotton": 0.6, "Sugarcane": 0.55}
-        k_val = st.slider("Extinction Coefficient (k)", 0.1, 1.0, k_map[crop_type], 0.05)
 
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        cover_pct = (np.sum(thresh == 255) / gray.size) * 100.0
-        gap_frac = max(0.01, min(0.99, 1.0 - cover_pct / 100.0))
-        lai = -np.log(gap_frac) / k_val
+        k_value = st.slider(
+            "Canopy Extinction Coefficient (k)",
+            0.1, 1.0, 0.5, 0.05
+        )
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Canopy Cover", f"{cover_pct:.2f}%")
-        c2.metric("Gap Fraction", f"{gap_frac:.3f}")
-        c3.metric("Estimated LAI / PAI", f"{lai:.2f}")
+        if st.button(
+            "Analyze Canopy",
+            use_container_width=True
+        ):
 
-else:
-    st.title("📊 Field Data Logger & AI Report")
-    if st.session_state["records"]:
-        df = pd.DataFrame(st.session_state["records"])
-        st.dataframe(df, use_container_width=True)
+            overlay, mask, metrics = analyze_canopy(
+                img, k_value
+            )
+
+            st.image(
+                cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB),
+                caption="Canopy Segmentation Overlay"
+            )
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Canopy Cover",
+                f"{metrics['Canopy Cover (%)']}%"
+            )
+
+            b.metric(
+                "Gap Fraction",
+                metrics["Gap Fraction"]
+            )
+
+            c.metric(
+                "Optical PAI",
+                metrics["Optical PAI Estimate"]
+            )
+
+            st.image(
+                mask,
+                caption="Binary Canopy Mask"
+            )
+
+            st.warning(
+                "Optical PAI is a model-based estimate, not "
+                "a direct LAI measurement. Clumping, view "
+                "angle, illumination and soil background "
+                "affect the result. Validate against field "
+                "measurements before reporting LAI."
+            )
+
+            st.json(metrics)
+
+
+# =====================================================
+# 13. RESEARCH DATA
+# =====================================================
+
+elif mode == "Research Data":
+
+    st.title("📊 Research Data Management")
+
+    if st.session_state.records:
+
+        df = pd.DataFrame(
+            st.session_state.records
+        )
+
+        st.dataframe(
+            df,
+            use_container_width=True
+        )
+
+        st.markdown("### Sample Comparison")
+
+        show_comparison(df)
+
+        csv = df.to_csv(
+            index=False
+        ).encode("utf-8")
+
         st.download_button(
-            "⬇️ Export CSV Log",
-            data=df.to_csv(index=False).encode("utf-8"),
-            file_name="agripheno_records.csv",
-            mime="text/csv",
+            "⬇️ Download CSV",
+            csv,
+            "agripheno_research_data.csv",
+            "text/csv",
+            use_container_width=True
         )
-    else:
-        st.info("No logged measurements yet.")
 
-    if st.button("Generate AI Agronomic Report"):
-        if not client:
-            st.warning("GROQ_API_KEY not configured; showing baseline agronomic guidance.")
-            st.info(
-                "Verify reference marker span in cm before pooling plot-level leaf area; "
-                "compare SPAD estimates against a calibrated meter for nitrogen top-dressing."
+        excel_buffer = io.BytesIO()
+
+        with pd.ExcelWriter(
+            excel_buffer,
+            engine="openpyxl"
+        ) as writer:
+
+            df.to_excel(
+                writer,
+                index=False,
+                sheet_name="Phenotyping Data"
             )
-        else:
-            summary = st.session_state["records"][-1] if st.session_state["records"] else {}
-            prompt = f"Provide concise agronomic nitrogen and canopy guidance for this record: {summary}"
-            try:
-                res = client.responses.create(input=prompt, model="openai/gpt-oss-20b")
-                st.write(res.output_text)
-            except Exception as exc:
-                st.error(f"API Error: {exc}")
+
+        st.download_button(
+            "⬇️ Download Excel",
+            excel_buffer.getvalue(),
+            "agripheno_research_data.xlsx",
+            use_container_width=True
+        )
+
+        if st.button("Clear Session Records"):
+            st.session_state.records = []
+            st.rerun()
+
+    else:
+        st.info(
+            "No records available. First analyze and save "
+            "leaf samples."
+        )
+
+
+# =====================================================
+# 14. AI AGRONOMIC REPORT
+# =====================================================
+
+elif mode == "AI Agronomic Report":
+
+    st.title("🤖 AI Agronomic Research Assistant")
+
+    if not st.session_state.records:
+
+        st.info(
+            "Save some measurements before generating "
+            "an agronomic report."
+        )
+
+    else:
+
+        df = pd.DataFrame(
+            st.session_state.records
+        )
+
+        st.dataframe(
+            df,
+            use_container_width=True
+        )
+
+        if st.button(
+            "Generate AI Research Report",
+            use_container_width=True
+        ):
+
+            if client is None:
+
+                st.error(
+                    "GROQ_API_KEY is missing. Configure "
+                    "your API key in environment variables "
+                    "or Streamlit secrets."
+                )
+
+            else:
+
+                summary = df.describe(
+                    include="all"
+                ).to_string()
+
+                prompt = f"""
+You are an agricultural research assistant.
+
+Analyze the following plant phenotyping dataset.
+
+Crop: {crop}
+Project: {project}
+
+Dataset summary:
+{summary}
+
+Provide:
+
+1. Key observations.
+2. Leaf growth and morphology interpretation.
+3. Leaf color and visual condition interpretation.
+4. Differences between samples, treatments and replications.
+5. Possible agronomic explanations.
+6. Limitations of image-based measurements.
+7. Recommendations for further experiments.
+
+Important:
+Do not invent experimental findings.
+Do not claim that DGCI is a measured SPAD value.
+Distinguish observations from hypotheses.
+Do not claim statistical significance without
+an appropriate statistical test.
+"""
+
+                with st.spinner(
+                    "Analyzing research data..."
+                ):
+
+                    try:
+
+                        response = client.chat.completions.create(
+                            model="openai/gpt-oss-20b",
+                            messages=[
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "You are a scientific "
+                                        "agronomy research assistant."
+                                    )
+                                },
+                                {
+                                    "role": "user",
+                                    "content": prompt
+                                }
+                            ],
+                            temperature=0.2
+                        )
+
+                        st.markdown("### Research Report")
+
+                        st.markdown(
+                            response.choices[0].message.content
+                        )
+
+                    except Exception as error:
+
+                        st.error(
+                            f"AI API Error: {error}"
+                        )
+
+
+# =====================================================
+# 15. FOOTER
+# =====================================================
+
+st.markdown("---")
+
+st.markdown(
+    """
+    <div style="text-align:center;color:#94a3b8;">
+    🌿 AgriPheno Pro | Digital Plant Phenotyping
+    <br>
+    Computer Vision • Agronomy • Research Analytics
+    </div>
+    """,
+    unsafe_allow_html=True
+)
