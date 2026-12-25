@@ -1,10 +1,15 @@
-import io
 import os
 import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
 from openai import OpenAI
+
+try:
+    from streamlit_image_coordinates import streamlit_image_coordinates
+    HAS_IMAGE_CLICK = True
+except ImportError:
+    HAS_IMAGE_CLICK = False
 
 st.set_page_config(
     page_title="AgriPheno Pro | Leaf Morphometry",
@@ -70,19 +75,14 @@ st.sidebar.markdown("### Calibration")
 ref_span_cm = st.sidebar.number_input(
     "Reference Span (cm)", min_value=1.0, max_value=100.0, value=12.0, step=0.5
 )
-ref_span_px = st.sidebar.slider(
-    "Reference Span in Image (px)",
-    min_value=150,
-    max_value=2400,
-    value=620,
-    step=10,
-    help="Adjust to match the pixel distance across your reference markers/card if auto-detection is 0.",
-)
 auto_marker_scale = st.sidebar.checkbox("Auto-detect outer markers", value=True)
 exclude_halo = st.sidebar.checkbox("Exclude Petiole lime halo & badge", value=True)
 perimeter_mode = st.sidebar.selectbox(
     "Perimeter Basis",
     ["Outer Contours Only", "Outer + Inner Holes"],
+)
+include_all_leaflets = st.sidebar.checkbox(
+    "Include all touching/nearby leaflets (trifoliate)", value=True
 )
 
 
@@ -102,7 +102,10 @@ def detect_outer_marker_span_px(bgr_img):
         x, y, cw, ch = cv2.boundingRect(cnt)
         if min_side <= cw <= max_side and min_side <= ch <= max_side:
             ratio = cw / float(ch)
-            if 0.7 <= ratio <= 1.4 and np.hypot((x + cw / 2) - cx, (y + ch / 2) - cy) > min(h, w) * 0.15:
+            if (
+                0.7 <= ratio <= 1.4
+                and np.hypot((x + cw / 2) - cx, (y + ch / 2) - cy) > min(h, w) * 0.15
+            ):
                 centers.append((x + cw / 2.0, y + ch / 2.0))
     if len(centers) >= 4:
         pts = np.array(centers, dtype=np.float32)
@@ -112,7 +115,7 @@ def detect_outer_marker_span_px(bgr_img):
     return None, 0
 
 
-def segment_leaf_boundary(bgr_img, remove_halo=True):
+def segment_leaf_boundary(bgr_img, remove_halo=True, click_xy=None, trifoliate=True):
     hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
     h_ch, s_ch, v_ch = cv2.split(hsv)
 
@@ -125,7 +128,9 @@ def segment_leaf_boundary(bgr_img, remove_halo=True):
     ).astype(np.uint8) * 255
 
     if remove_halo:
-        halo = ((h_ch >= 22) & (h_ch <= 48) & (s_ch >= 115) & (v_ch >= 180)).astype(np.uint8) * 255
+        halo = (
+            (h_ch >= 22) & (h_ch <= 48) & (s_ch >= 115) & (v_ch >= 180)
+        ).astype(np.uint8) * 255
         halo = cv2.dilate(halo, np.ones((9, 9), np.uint8), iterations=1)
         mask = cv2.bitwise_and(mask, cv2.bitwise_not(halo))
 
@@ -137,19 +142,57 @@ def segment_leaf_boundary(bgr_img, remove_halo=True):
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    keep = [i for i in range(1, num_labels) if stats[i, cv2.CC_STAT_AREA] >= 120]
-    clean_mask = np.isin(labels, keep).astype(np.uint8) * 255 if keep else np.zeros_like(mask)
-    return clean_mask
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+    valid = [i for i in range(1, num_labels) if stats[i, cv2.CC_STAT_AREA] >= 120]
+    if not valid:
+        return np.zeros_like(mask)
+
+    # If the user clicked on the photo, isolate ONLY the clicked leaf (and nearby leaflets if trifoliate)
+    if click_xy is not None:
+        cx, cy = int(click_xy[0]), int(click_xy[1])
+        h, w = mask.shape
+        cx = max(0, min(w - 1, cx))
+        cy = max(0, min(h - 1, cy))
+
+        target_label = int(labels[cy, cx])
+        if target_label not in valid:
+            # Find nearest valid leaf component to the click point
+            target_label = min(
+                valid,
+                key=lambda i: np.hypot(centroids[i][0] - cx, centroids[i][1] - cy),
+            )
+
+        if trifoliate:
+            tx, ty = centroids[target_label]
+            max_dist = min(h, w) * 0.28
+            keep = [
+                i
+                for i in valid
+                if np.hypot(centroids[i][0] - tx, centroids[i][1] - ty) <= max_dist
+            ]
+        else:
+            keep = [target_label]
+    else:
+        keep = valid
+
+    return np.isin(labels, keep).astype(np.uint8) * 255
 
 
-def analyze_leaf(bgr_img, cm_per_px, perim_mode):
-    mask = segment_leaf_boundary(bgr_img, remove_halo=exclude_halo)
+def analyze_leaf(bgr_img, cm_per_px, perim_mode, click_xy=None):
+    mask = segment_leaf_boundary(
+        bgr_img,
+        remove_halo=exclude_halo,
+        click_xy=click_xy,
+        trifoliate=include_all_leaflets,
+    )
     annotated = bgr_img.copy()
 
     contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if contours:
-        cv2.drawContours(annotated, contours, -1, (0, 255, 170), 2)
+        # Draw crisp boundary strictly along the leaf edges
+        cv2.drawContours(annotated, contours, -1, (0, 255, 170), 3)
 
     pixel_area = float(np.sum(mask > 0))
     if contours and hierarchy is not None:
@@ -164,8 +207,6 @@ def analyze_leaf(bgr_img, cm_per_px, perim_mode):
     ys, xs = np.where(mask > 0)
     if len(xs) > 0:
         rect = cv2.minAreaRect(np.column_stack([xs, ys]).astype(np.float32))
-        box = cv2.boxPoints(rect).astype(np.int32)
-        cv2.polylines(annotated, [box], True, (255, 210, 0), 2)
         (_, _), (rw, rh), _ = rect
         length_cm = max(rw, rh) * cm_per_px
         width_cm = min(rw, rh) * cm_per_px
@@ -197,13 +238,18 @@ def analyze_leaf(bgr_img, cm_per_px, perim_mode):
 
 
 def to_png_bytes(bgr_img):
-    rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-    ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    ok, buf = cv2.imencode(".png", bgr_img)
     return buf.tobytes() if ok else b""
 
 
 if "active_img" not in st.session_state:
     st.session_state["active_img"] = None
+if "active_img_id" not in st.session_state:
+    st.session_state["active_img_id"] = None
+if "selected_leaf" not in st.session_state:
+    st.session_state["selected_leaf"] = False
+if "click_xy" not in st.session_state:
+    st.session_state["click_xy"] = None
 if "records" not in st.session_state:
     st.session_state["records"] = []
 
@@ -212,7 +258,7 @@ if app_mode == "1. Leaf Analysis & Morphometry":
         """
         <div class="hero-banner">
             <h1 style="margin:0;">🌿 Leaf Analysis & Morphometry Suite</h1>
-            <p style="margin:6px 0 0 0;color:#cbd5e1;">Capture a live leaf photo or pick one from your phone gallery to map its boundary and compute morphometrics.</p>
+            <p style="margin:6px 0 0 0;color:#cbd5e1;">Upload or capture a leaf photo, then <strong>click on the leaf</strong> to outline its exact boundary and reveal measurements.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -228,43 +274,75 @@ if app_mode == "1. Leaf Analysis & Morphometry":
         )
 
     if captured is not None:
-        raw_bytes = np.asarray(bytearray(captured.getvalue()), dtype=np.uint8)
-        decoded = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
-        if decoded is not None:
-            st.session_state["active_img"] = decoded
+        img_id = f"{source_mode}_{captured.name}_{len(captured.getvalue())}"
+        if st.session_state["active_img_id"] != img_id:
+            raw_bytes = np.asarray(bytearray(captured.getvalue()), dtype=np.uint8)
+            decoded = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            if decoded is not None:
+                st.session_state["active_img"] = decoded
+                st.session_state["active_img_id"] = img_id
+                # Reset results until the user clicks on the new photo
+                st.session_state["selected_leaf"] = False
+                st.session_state["click_xy"] = None
 
     img = st.session_state["active_img"]
     if img is None:
         st.info("Select **Live** to capture a leaf or **Photo** to choose an existing image from your gallery.")
+    elif not st.session_state["selected_leaf"]:
+        st.warning("👆 **Click directly on the leaf in the photo below** to draw the boundary marker and calculate measurements.")
+        rgb_preview = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+        if HAS_IMAGE_CLICK:
+            coords = streamlit_image_coordinates(rgb_preview, key=f"pick_{st.session_state['active_img_id']}")
+            if coords is not None:
+                st.session_state["click_xy"] = (coords["x"], coords["y"])
+                st.session_state["selected_leaf"] = True
+                st.rerun()
+        else:
+            st.image(rgb_preview, caption="Uploaded Photo (Waiting for your click)", use_container_width=True)
+            if st.button("✅ Click / Analyze This Leaf", use_container_width=True):
+                h, w = img.shape[:2]
+                st.session_state["click_xy"] = (w // 2, h // 2)
+                st.session_state["selected_leaf"] = True
+                st.rerun()
     else:
         detected_span_px, marker_count = (
             detect_outer_marker_span_px(img) if auto_marker_scale else (None, 0)
         )
-        span_px = detected_span_px if detected_span_px else float(ref_span_px)
+        h, w = img.shape[:2]
+        fallback_span_px = min(h, w) * 0.73
+        span_px = detected_span_px if detected_span_px else fallback_span_px
         cm_per_px = ref_span_cm / max(span_px, 1.0)
 
-        annotated, metrics = analyze_leaf(img, cm_per_px, perimeter_mode)
+        annotated, metrics = analyze_leaf(
+            img, cm_per_px, perimeter_mode, click_xy=st.session_state["click_xy"]
+        )
 
         col_img, col_stats = st.columns([1.25, 1])
         with col_img:
             st.image(
                 cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
-                caption="Detected Leaf Boundary Overlay",
+                caption="Leaf Edge Boundary Marker",
                 use_container_width=True,
             )
+            btn_c1, btn_c2 = st.columns(2)
             png_bytes = to_png_bytes(annotated)
             if png_bytes:
-                st.download_button(
-                    "💾 Save Annotated Leaf to Gallery / Downloads",
+                btn_c1.download_button(
+                    "💾 Save to Gallery / Downloads",
                     data=png_bytes,
                     file_name="agripheno_leaf_boundary.png",
                     mime="image/png",
                     use_container_width=True,
                 )
+            if btn_c2.button("🔄 Pick Another Point", use_container_width=True):
+                st.session_state["selected_leaf"] = False
+                st.session_state["click_xy"] = None
+                st.rerun()
 
         with col_stats:
             st.subheader("Telemetry & Measurements")
-            scale_src = "Auto Markers" if detected_span_px else "Manual Ref"
+            scale_src = "Auto Markers" if detected_span_px else "Image Ratio Ref"
             st.caption(f"Markers: {marker_count} | Scale: {cm_per_px:.4f} cm/px ({scale_src})")
 
             m1, m2 = st.columns(2)
