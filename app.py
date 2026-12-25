@@ -323,115 +323,126 @@ def generate_aruco_marker(marker_id, size_px=200):
 
 
 # =========================================================
-# CALIBRATION PAD IMAGE
+# CALIBRATION PAD PAGE
 # =========================================================
 
-def generate_calibration_board():
+elif page == "Calibration Pad":
 
-    board = np.ones(
-        (BOARD_HEIGHT_PX, BOARD_WIDTH_PX),
-        dtype=np.uint8
-    ) * 255
+    st.title("📏 AgriPheno Pro Calibration Pad")
 
-    marker_size = int(
-        MARKER_SIZE_MM * PIXELS_PER_MM
+    st.write(
+        "Generate and download the standardized "
+        "200 × 150 mm calibration board."
     )
 
-    margin = int(
-        MARKER_MARGIN_MM * PIXELS_PER_MM
+    st.info(
+        """
+        Calibration Board Specifications:
+
+        • Board Size: 200 × 150 mm
+        • ArUco Dictionary: DICT_4X4_50
+        • Marker IDs: 0, 1, 2, 3
+        • Marker Size: 20 × 20 mm
+        • Resolution: 10 pixels/mm
+        """
     )
 
-    positions = {
-        0: (margin, margin),
-        1: (
-            BOARD_WIDTH_PX - margin - marker_size,
-            margin
-        ),
-        2: (
-            margin,
-            BOARD_HEIGHT_PX - margin - marker_size
-        ),
-        3: (
-            BOARD_WIDTH_PX - margin - marker_size,
-            BOARD_HEIGHT_PX - margin - marker_size
-        )
-    }
-
-    for marker_id, (x, y) in positions.items():
-
-        marker = generate_aruco_marker(
-            marker_id,
-            marker_size
-        )
-
-        board[
-            y:y + marker_size,
-            x:x + marker_size
-        ] = marker
-
-    return board
-
-
-# =========================================================
-# CALIBRATION PAD PDF
-# =========================================================
-
-def create_calibration_pdf():
+    # Generate calibration board
 
     board = generate_calibration_board()
 
-    rgb = cv2.cvtColor(
+    st.subheader("Calibration Board Preview")
+
+    st.image(
         board,
-        cv2.COLOR_GRAY2RGB
+        caption="AgriPheno Pro Standard Calibration Board",
+        use_container_width=True
     )
 
-    pil_image = Image.fromarray(rgb)
+    st.divider()
 
-    image_buffer = io.BytesIO()
+    # Generate PDF
 
-    pil_image.save(
-        image_buffer,
-        format="PNG"
+    try:
+
+        pdf_data = create_calibration_pdf()
+
+        st.download_button(
+            label="⬇️ Download Calibration Pad PDF",
+            data=pdf_data,
+            file_name="AgriPheno_Calibration_Pad.pdf",
+            mime="application/pdf",
+            key="download_calibration_pad",
+            use_container_width=True
+        )
+
+        st.success(
+            "Calibration Pad PDF is ready."
+        )
+
+    except Exception as e:
+
+        st.error(
+            f"PDF generation failed: {str(e)}"
+        )
+
+    st.divider()
+
+    # Download PNG alternative
+
+    try:
+
+        png_buffer = io.BytesIO()
+
+        Image.fromarray(board).save(
+            png_buffer,
+            format="PNG"
+        )
+
+        png_data = png_buffer.getvalue()
+
+        st.download_button(
+            label="⬇️ Download Calibration Pad PNG",
+            data=png_data,
+            file_name="AgriPheno_Calibration_Pad.png",
+            mime="image/png",
+            key="download_calibration_png",
+            use_container_width=True
+        )
+
+    except Exception as e:
+
+        st.error(
+            f"PNG generation failed: {str(e)}"
+        )
+
+    st.divider()
+
+    # Printing instructions
+
+    st.subheader("Printing Instructions")
+
+    st.markdown(
+        """
+        1. Download the PDF file.
+        2. Open it in a PDF viewer.
+        3. Select **Actual Size / 100%**.
+        4. Disable **Fit to Page**.
+        5. Print on matte white paper.
+        6. Verify the printed board using a ruler.
+
+        **Physical dimensions must be exactly 200 × 150 mm.**
+        """
     )
 
-    image_buffer.seek(0)
-
-    pdf_buffer = io.BytesIO()
-
-    page_width = BOARD_WIDTH_MM * mm
-    page_height = BOARD_HEIGHT_MM * mm
-
-    pdf = canvas.Canvas(
-        pdf_buffer,
-        pagesize=(page_width, page_height)
+    st.warning(
+        """
+        Important: Do not use a resized or stretched image.
+        Incorrect printing scale will produce inaccurate
+        leaf area and length measurements.
+        """
     )
-
-    pdf.drawImage(
-        ImageReader(image_buffer),
-        0,
-        0,
-        width=page_width,
-        height=page_height
-    )
-
-    pdf.setStrokeColor(HexColor("#000000"))
-
-    pdf.rect(
-        0,
-        0,
-        page_width,
-        page_height
-    )
-
-    pdf.showPage()
-    pdf.save()
-
-    pdf_buffer.seek(0)
-
-    return pdf_buffer.getvalue()
-
-
-# =========================================================
+#  =========================================================
 # IMAGE READER IMPORT
 # =========================================================
 
